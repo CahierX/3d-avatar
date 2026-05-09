@@ -40,14 +40,36 @@ const BODY_TEXTURE_GROUPS = {
  *
  * 关键词按长度优先匹配（irisl > eyel）。
  */
+/**
+ * 眼球混合配置（方案 B）：
+ *   底层贴 Sclera（眼白+血丝），虹膜用 shader 根据 UV 中心距离混合进去。
+ *   字段：irisD=虹膜 BC 贴图；irisCenter=虹膜中心 UV；irisRadius=虹膜半径；irisSoft=边缘羽化宽度。
+ */
 const HEAD_TEXTURE_GROUPS = {
-  skin:      { d: "T_Head_BC",     n: "T_Head_N",     metalness: 0, roughness: 0.7 },
-  teeth:     { d: "T_Teeth_BC",                       metalness: 0, roughness: 0.4 },
-  eyel:      { d: "T_EyeIrisL_BC", n: "T_EyeIrisL_N", metalness: 0, roughness: 0.2 },
-  eyer:      { d: "T_EyeIrisR_BC", n: "T_EyeIrisR_N", metalness: 0, roughness: 0.2 },
-  eyeshell:  { color: 0xffffff, transparent: true, opacity: 0.05, metalness: 0, roughness: 0.1 },
+  skin:  { d: "T_Head_BC",  n: "T_Head_N",  metalness: 0, roughness: 0.7 },
+  teeth: { d: "T_Teeth_BC",                 metalness: 0, roughness: 0.4 },
+  eyel: {
+    d: "T_EyeScleraL_BC", n: "T_EyeScleraL_N",
+    irisD: "T_EyeIrisL_BC",
+    irisCenter: [0.5, 0.5], irisRadius: 0.12, irisSoft: 0.015,
+    irisColor: [0.35, 0.55, 0.75],
+    pupilSize: 0.035,
+    limbalSize: 0.105, limbalDarkness: 0.5,
+    metalness: 0, roughness: 0.2,
+  },
+  eyer: {
+    d: "T_EyeScleraR_BC", n: "T_EyeScleraR_N",
+    irisD: "T_EyeIrisR_BC",
+    irisCenter: [0.5, 0.5], irisRadius: 0.12, irisSoft: 0.015,
+    irisColor: [0.35, 0.55, 0.75],
+    pupilSize: 0.035,
+    limbalSize: 0.105, limbalDarkness: 0.5,
+    metalness: 0, roughness: 0.2,
+  },
+  eyeshell:  { color: 0xffffff, transparent: true, opacity: 0.08, metalness: 0, roughness: 0.05 },
   lacrimal:  { color: 0xffe4cc, transparent: true, opacity: 0.3,  metalness: 0, roughness: 0.2 },
-  eyelashes: { hide: true },
+  // 睫毛暂作黑色半透明，先看形态是否合理（方案 3 调试）
+  eyelashes: { color: 0x000000, transparent: true, opacity: 0.6, depthWrite: false, metalness: 0, roughness: 1 },
   hide:      { hide: true },
 };
 
@@ -76,6 +98,7 @@ const buildMaterial = (baseUrl, group) => {
     params.transparent = true;
     if (group.opacity !== undefined) params.opacity = group.opacity;
   }
+  if (group.depthWrite === false) params.depthWrite = false;
   if (group.d) params.map = loadTexture(`${baseUrl}/${group.d}.PNG`, { srgb: true });
   if (group.n) params.normalMap = loadTexture(`${baseUrl}/${group.n}.PNG`);
   if (group.orm) {
@@ -93,7 +116,62 @@ const buildMaterial = (baseUrl, group) => {
     params.alphaMap = loadTexture(`${baseUrl}/${group.op}.PNG`);
     params.transparent = true;
   }
-  return new MeshStandardMaterial(params);
+  const mat = new MeshStandardMaterial(params);
+
+  // 方案 B 增强版：Sclera 作底，shader 在虹膜区域叠加：
+  //   1) 虹膜底色 × Iris detail 贴图亮度   2) 外缘 limbal ring 暗化   3) 中心瞳孔纯黑
+  if (group.irisD) {
+    const irisMap = loadTexture(`${baseUrl}/${group.irisD}.PNG`, { srgb: true });
+
+    mat.onBeforeCompile = (shader) => {
+      shader.uniforms.uIrisMap = { value: irisMap };
+      shader.uniforms.uIrisCenter = { value: group.irisCenter ?? [0.5, 0.5] };
+      shader.uniforms.uIrisRadius = { value: group.irisRadius ?? 0.12 };
+      shader.uniforms.uIrisSoft = { value: group.irisSoft ?? 0.015 };
+      shader.uniforms.uIrisColor = { value: group.irisColor ?? [0.35, 0.55, 0.75] };
+      shader.uniforms.uPupilSize = { value: group.pupilSize ?? 0.035 };
+      shader.uniforms.uLimbalSize = { value: group.limbalSize ?? 0.105 };
+      shader.uniforms.uLimbalDarkness = { value: group.limbalDarkness ?? 0.5 };
+
+      shader.fragmentShader = shader.fragmentShader
+        .replace(
+          "#include <common>",
+          `#include <common>
+           uniform sampler2D uIrisMap;
+           uniform vec2 uIrisCenter;
+           uniform float uIrisRadius;
+           uniform float uIrisSoft;
+           uniform vec3 uIrisColor;
+           uniform float uPupilSize;
+           uniform float uLimbalSize;
+           uniform float uLimbalDarkness;`
+        )
+        .replace(
+          "#include <map_fragment>",
+          `#include <map_fragment>
+           {
+             float d = distance(vMapUv, uIrisCenter);
+             // 虹膜区域 mask（圆盘，边缘羽化）
+             float irisMask = 1.0 - smoothstep(uIrisRadius - uIrisSoft, uIrisRadius, d);
+             // 采样 iris detail 贴图并提亮作为"纹理 tint"
+             vec3 irisDetail = texture2D(uIrisMap, vMapUv).rgb;
+             float detail = clamp(max(max(irisDetail.r, irisDetail.g), irisDetail.b) * 6.0, 0.2, 1.0);
+             // 径向渐变：中心略深，外缘略亮，接近真实虹膜
+             float radial = smoothstep(uPupilSize, uIrisRadius, d);
+             vec3 irisCol = uIrisColor * mix(0.6, 1.15, radial) * detail;
+             diffuseColor.rgb = mix(diffuseColor.rgb, irisCol, irisMask);
+             // limbal ring：虹膜外缘的暗环（真人眼典型特征）
+             float limbal = smoothstep(uIrisRadius, uLimbalSize, d) * smoothstep(uIrisRadius + uIrisSoft, uIrisRadius, d);
+             diffuseColor.rgb *= mix(1.0, 1.0 - uLimbalDarkness, limbal);
+             // 瞳孔：纯黑
+             float pupil = 1.0 - smoothstep(uPupilSize - 0.005, uPupilSize, d);
+             diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.0), pupil);
+           }`
+        );
+    };
+  }
+
+  return mat;
 };
 
 /** 关键词匹配（按 key 长度从长到短，避免 yaodai 误匹配 yaodai02） */
